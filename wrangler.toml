@@ -1,0 +1,15 @@
+name = "bot-proxy"
+main = "src/index.js"
+compatibility_date = "2024-09-23"
+workers_dev = false
+
+routes = [
+  { pattern = "api.blackdiamondconsulting.ai/*", zone_name = "blackdiamondconsulting.ai" }
+]
+
+[[kv_namespaces]]
+binding = "SITES"
+id = "d563df52d1824ec5a13c5e9c6a519192"
+
+# Set secrets via CLI — never commit them:
+#   wrangler secret put ADMIN_SECRET

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bot Proxy — Register a Site</title>
+  <style>
+    body { font-family: Inter, Segoe UI, Arial, sans-serif; max-width: 540px; margin: 60px auto; padding: 0 20px; color: #111; }
+    h1 { font-size: 1.3rem; margin-bottom: 4px; }
+    p.sub { color: #6b7280; margin-bottom: 28px; font-size: .9rem; }
+    label { display: block; font-size: .85rem; font-weight: 600; margin-bottom: 4px; margin-top: 16px; }
+    input, textarea { width: 100%; padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; font-size: .9rem; box-sizing: border-box; }
+    textarea { height: 100px; resize: vertical; }
+    button { margin-top: 20px; background: #0b6efd; color: #fff; border: none; padding: 10px 20px; border-radius: 6px; cursor: pointer; font-size: .95rem; }
+    #result { margin-top: 24px; padding: 16px; background: #f0f7ff; border-radius: 8px; display: none; }
+    #result h2 { margin: 0 0 8px; font-size: 1rem; }
+    code { background: #e8f0fe; padding: 2px 6px; border-radius: 4px; font-size: .85rem; word-break: break-all; }
+    #error { margin-top: 16px; color: #dc2626; font-size: .9rem; display: none; }
+  </style>
+</head>
+<body>
+  <h1>Register a New Site</h1>
+  <p class="sub">Creates a site_id and returns an embed snippet for the business owner.</p>
+
+  <form id="regForm">
+    <label for="adminSecret">Admin Secret</label>
+    <input id="adminSecret" type="password" placeholder="your ADMIN_SECRET" required />
+
+    <label for="domain">Site Domain (no https://)</label>
+    <input id="domain" type="text" placeholder="acme.com" required />
+
+    <label for="apiKey">Anthropic API Key</label>
+    <input id="apiKey" type="password" placeholder="sk-ant-..." required />
+
+    <label for="systemPrompt">System Prompt</label>
+    <textarea id="systemPrompt" placeholder="You are a helpful assistant for Acme Corp..."></textarea>
+
+    <label for="workerUrl">Worker URL</label>
+    <input id="workerUrl" type="url" placeholder="https://bot-proxy.yourname.workers.dev" required />
+
+    <button type="submit">Register Site</button>
+  </form>
+
+  <div id="error"></div>
+
+  <div id="result">
+    <h2>Site registered!</h2>
+    <p><strong>Site ID:</strong> <code id="siteId"></code></p>
+    <p><strong>Embed snippet</strong> — paste into the &lt;body&gt; of the business's website:</p>
+    <code id="embedSnippet"></code>
+  </div>
+
+  <script>
+    document.getElementById('regForm').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      const errorEl = document.getElementById('error');
+      const resultEl = document.getElementById('result');
+      errorEl.style.display = 'none';
+      resultEl.style.display = 'none';
+
+      const workerUrl = document.getElementById('workerUrl').value.replace(/\/$/, '');
+      const payload = {
+        domain: document.getElementById('domain').value.trim(),
+        api_key: document.getElementById('apiKey').value.trim(),
+        system_prompt: document.getElementById('systemPrompt').value.trim(),
+      };
+
+      try {
+        const res = await fetch(workerUrl + '/admin/register', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + document.getElementById('adminSecret').value.trim(),
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Registration failed');
+
+        document.getElementById('siteId').textContent = data.site_id;
+        document.getElementById('embedSnippet').textContent = data.embed;
+        resultEl.style.display = 'block';
+      } catch (err) {
+        errorEl.textContent = 'Error: ' + err.message;
+        errorEl.style.display = 'block';
+      }
+    });
+  </script>
+</body>
+</html>
