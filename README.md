@@ -18,7 +18,7 @@ Client website  →  Cloudflare Worker (api.blackdiamondconsulting.ai)  →  Ant
 |---|---|---|
 | Runs | The Cloudflare Worker | Their website |
 | Pays | Cloudflare (near zero) | Anthropic (their own account) |
-| Knows | `ADMIN_SECRET` | Nothing about the infrastructure |
+| Knows | `ADMIN_SECRET`, `ENCRYPTION_KEY` | Nothing about the infrastructure |
 
 ---
 
@@ -28,9 +28,12 @@ Client website  →  Cloudflare Worker (api.blackdiamondconsulting.ai)  →  Ant
 npm install
 wrangler login                        # one-time browser OAuth to your CF account
 wrangler kv:namespace create SITES   # paste the returned IDs into wrangler.toml
-wrangler secret put ADMIN_SECRET     # set a strong password — you'll use this to register clients
+wrangler secret put ADMIN_SECRET     # strong password — gates client registration
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))" | wrangler secret put ENCRYPTION_KEY
 npm run deploy
 ```
+
+`ENCRYPTION_KEY` is a 32-byte random master key used to encrypt each client's Anthropic API key at rest with AES-256-GCM (unique key per site via HKDF-SHA256).
 
 ### DNS (Cloudflare dashboard → blackdiamondconsulting.ai → DNS)
 
@@ -73,9 +76,9 @@ Each registered site is an entry in Cloudflare KV:
 
 ```
 SITES (KV namespace)
-├── f2f67fa6  →  { domain: "localhost",        api_key: "sk-ant-...", system_prompt: "BluePipe Plumbing..." }
-├── a1b2c3d4  →  { domain: "acme-electric.com", api_key: "sk-ant-...", system_prompt: "Acme Electric..." }
-└── e5f6g7h8  →  { domain: "bestplumber.com",   api_key: "sk-ant-...", system_prompt: "Best Plumber..." }
+├── f2f67fa6  →  { domain: "localhost",        api_key_enc: "<encrypted>", system_prompt: "BluePipe Plumbing..." }
+├── a1b2c3d4  →  { domain: "acme-electric.com", api_key_enc: "<encrypted>", system_prompt: "Acme Electric..." }
+└── e5f6g7h8  →  { domain: "bestplumber.com",   api_key_enc: "<encrypted>", system_prompt: "Best Plumber..." }
 ```
 
 - Each client's Anthropic charges go to **their own account**
