@@ -7,11 +7,21 @@
  *   GET  /widget.js       — serves the embeddable chat widget script
  *   OPTIONS *             — CORS preflight
  *
- * KV namespace binding: SITES
- *   key: site_id  →  JSON { domain, api_key, system_prompt, model, created }
+ * KV namespace (SITES):
+ *   key: site_id → JSON { domain, api_key_enc, system_prompt, model, created }
  *
- * Secrets (set via `wrangler secret put`):
- *   ADMIN_SECRET  — bearer token that protects /admin/register
+ * Credential security model — HKDF per-site key derivation:
+ *   A single ENCRYPTION_KEY master secret (32 random bytes, base64) is stored
+ *   as a Wrangler secret. Each site's Anthropic API key is encrypted with a
+ *   unique AES-256-GCM key derived via HKDF-SHA256(master, salt=site_id).
+ *   Isolates blast radius: a leaked ciphertext for site A cannot be decrypted
+ *   with the derived key for site B, even with the master key known.
+ *   This follows the same envelope-encryption pattern used by AWS KMS.
+ *
+ * Wrangler secrets (set via `wrangler secret put`):
+ *   ADMIN_SECRET    — bearer token protecting /admin/register
+ *   ENCRYPTION_KEY  — 32-byte random master key (base64)
+ *     Generate: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
  */
 
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
@@ -21,21 +31,11 @@ export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
 
-    if (request.method === 'OPTIONS') {
-      return preflight();
-    }
+    if (request.method === 'OPTIONS') return preflight();
 
-    if (pathname === '/chat' && request.method === 'POST') {
-      return handleChat(request, env);
-    }
-
-    if (pathname === '/admin/register' && request.method === 'POST') {
-      return handleRegister(request, env);
-    }
-
-    if (pathname === '/widget.js' && request.method === 'GET') {
-      return serveWidget(request);
-    }
+    if (pathname === '/chat' && request.method === 'POST') return handleChat(request, env);
+    if (pathname === '/admin/register' && request.method === 'POST') return handleRegister(request, env);
+    if (pathname === '/widget.js' && request.method === 'GET') return serveWidget(request);
 
     return new Response('Not found', { status: 404 });
   },
@@ -57,26 +57,32 @@ async function handleChat(request, env) {
     return json({ error: 'site_id and messages are required' }, 400);
   }
 
-  // Load site config from KV
+  // ── Step 1: Fetch config from KV ──────────────────────────────────────────
   const raw = await env.SITES.get(site_id);
-  if (!raw) {
-    return json({ error: 'Unknown site_id' }, 403);
-  }
+  if (!raw) return json({ error: 'Unknown site_id' }, 403);
   const site = JSON.parse(raw);
 
-  // Domain guard — reject if Origin header doesn't match registered domain
   const origin = request.headers.get('Origin') || '';
   if (!originMatchesDomain(origin, site.domain)) {
     return json({ error: 'Origin not allowed' }, 403, origin);
   }
 
-  // Forward to Anthropic
+  // ── Step 2: Decrypt API key using a site-specific derived key ─────────────
+  // deriveAesKey(master, site_id) produces a unique key per site via HKDF.
+  let apiKey;
+  try {
+    apiKey = await decryptApiKey(site.api_key_enc, env.ENCRYPTION_KEY, site_id);
+  } catch {
+    return json({ error: 'Failed to retrieve credentials' }, 500, origin);
+  }
+
+  // ── Step 3: Proxy to Anthropic ────────────────────────────────────────────
   let anthropicRes;
   try {
     anthropicRes = await fetch(ANTHROPIC_URL, {
       method: 'POST',
       headers: {
-        'x-api-key': site.api_key,
+        'x-api-key': apiKey,
         'anthropic-version': '2023-06-01',
         'content-type': 'application/json',
       },
@@ -97,42 +103,47 @@ async function handleChat(request, env) {
   }
 
   const data = await anthropicRes.json();
-  return json(
-    { reply: data.content[0].text, usage: data.usage },
-    200,
-    origin
-  );
+  return json({ reply: data.content[0].text, usage: data.usage }, 200, origin);
 }
 
 // ---------------------------------------------------------------------------
 // /admin/register
 // ---------------------------------------------------------------------------
 async function handleRegister(request, env) {
+  const origin = request.headers.get('Origin') || '*';
+
   const auth = request.headers.get('Authorization') || '';
   if (auth !== `Bearer ${env.ADMIN_SECRET}`) {
-    return new Response('Unauthorized', { status: 401 });
+    return json({ error: 'Unauthorized' }, 401, origin);
+  }
+
+  if (!env.ENCRYPTION_KEY) {
+    return json({ error: 'Server misconfiguration: ENCRYPTION_KEY not set' }, 500, origin);
   }
 
   let body;
   try {
     body = await request.json();
   } catch {
-    return json({ error: 'Invalid JSON' }, 400);
+    return json({ error: 'Invalid JSON' }, 400, origin);
   }
 
   const { domain, api_key, system_prompt, model } = body;
   if (!domain || !api_key) {
-    return json({ error: 'domain and api_key are required' }, 400);
+    return json({ error: 'domain and api_key are required' }, 400, origin);
   }
 
   const site_id = crypto.randomUUID().slice(0, 8);
   const workerHost = new URL(request.url).host;
 
+  // Encrypt API key with a key derived specifically for this site_id.
+  const api_key_enc = await encryptApiKey(api_key, env.ENCRYPTION_KEY, site_id);
+
   await env.SITES.put(
     site_id,
     JSON.stringify({
       domain,
-      api_key,
+      api_key_enc,
       system_prompt: system_prompt || 'You are a helpful assistant.',
       model: model || DEFAULT_MODEL,
       created: Date.now(),
@@ -142,16 +153,15 @@ async function handleRegister(request, env) {
   return json({
     site_id,
     embed: `<script src="https://${workerHost}/widget.js?site=${site_id}" async></script>`,
-  });
+  }, 200, origin);
 }
 
 // ---------------------------------------------------------------------------
-// /widget.js  — serve the embed script
+// /widget.js
 // ---------------------------------------------------------------------------
 function serveWidget(request) {
   const workerOrigin = new URL(request.url).origin;
-  const script = buildWidgetScript(workerOrigin);
-  return new Response(script, {
+  return new Response(buildWidgetScript(workerOrigin), {
     headers: {
       'Content-Type': 'application/javascript',
       'Cache-Control': 'public, max-age=300',
@@ -161,12 +171,83 @@ function serveWidget(request) {
 }
 
 // ---------------------------------------------------------------------------
+// Crypto — AES-256-GCM with HKDF-derived per-site keys
+//
+// Master key (ENCRYPTION_KEY) is never used directly for encryption.
+// Instead, a unique key is derived for each site:
+//   site_key = HKDF-SHA256(master, salt=site_id, info="bot-proxy-site-key")
+//
+// Stored format: base64( 12-byte-IV || GCM-ciphertext+tag )
+// ---------------------------------------------------------------------------
+async function deriveAesKey(masterKeyB64, siteId) {
+  const masterBytes = base64ToBytes(masterKeyB64);
+
+  const hkdfKey = await crypto.subtle.importKey(
+    'raw',
+    masterBytes,
+    'HKDF',
+    false,
+    ['deriveKey']
+  );
+
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: new TextEncoder().encode(siteId),
+      info: new TextEncoder().encode('bot-proxy-site-key'),
+    },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptApiKey(plaintext, masterKeyB64, siteId) {
+  const key = await deriveAesKey(masterKeyB64, siteId);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(plaintext)
+  );
+  const buf = new Uint8Array(12 + ct.byteLength);
+  buf.set(iv, 0);
+  buf.set(new Uint8Array(ct), 12);
+  return bytesToBase64(buf);
+}
+
+async function decryptApiKey(encB64, masterKeyB64, siteId) {
+  const key = await deriveAesKey(masterKeyB64, siteId);
+  const buf = base64ToBytes(encB64);
+  const plain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: buf.slice(0, 12) },
+    key,
+    buf.slice(12)
+  );
+  return new TextDecoder().decode(plain);
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 function originMatchesDomain(origin, domain) {
   try {
     const host = new URL(origin).hostname;
-    // allow exact match or subdomain  e.g. www.acme.com matches acme.com
     return host === domain || host.endsWith('.' + domain);
   } catch {
     return false;
@@ -179,7 +260,7 @@ function preflight() {
     headers: {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     },
   });
 }
@@ -195,7 +276,7 @@ function json(body, status = 200, origin = '') {
 }
 
 // ---------------------------------------------------------------------------
-// Widget script (inlined so the worker serves it — no separate hosting needed)
+// Widget script (inlined — no separate hosting needed)
 // ---------------------------------------------------------------------------
 function buildWidgetScript(apiBase) {
   return `

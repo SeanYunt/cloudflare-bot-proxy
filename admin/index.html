@@ -35,6 +35,9 @@
     <label for="systemPrompt">System Prompt</label>
     <textarea id="systemPrompt" placeholder="You are a helpful assistant for Acme Corp..."></textarea>
 
+    <label for="model">Model</label>
+    <input id="model" type="text" placeholder="claude-haiku-4-5-20251001" />
+
     <label for="workerUrl">Worker URL</label>
     <input id="workerUrl" type="url" placeholder="https://bot-proxy.yourname.workers.dev" required />
 
@@ -59,10 +62,12 @@
       resultEl.style.display = 'none';
 
       const workerUrl = document.getElementById('workerUrl').value.replace(/\/$/, '');
+      const modelVal = document.getElementById('model').value.trim();
       const payload = {
         domain: document.getElementById('domain').value.trim(),
         api_key: document.getElementById('apiKey').value.trim(),
         system_prompt: document.getElementById('systemPrompt').value.trim(),
+        ...(modelVal && { model: modelVal }),
       };
 
       try {

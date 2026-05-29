@@ -11,5 +11,11 @@ routes = [
 binding = "SITES"
 id = "d563df52d1824ec5a13c5e9c6a519192"
 
-# Set secrets via CLI — never commit them:
+# Secrets — set via CLI, never commit:
 #   wrangler secret put ADMIN_SECRET
+#   wrangler secret put ENCRYPTION_KEY
+#     Generate: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+#
+# Each site's API key is encrypted with a unique AES-256-GCM key derived from
+# ENCRYPTION_KEY using HKDF-SHA256(master, salt=site_id).
+# Compromising one site's ciphertext does not expose any other site's key.
