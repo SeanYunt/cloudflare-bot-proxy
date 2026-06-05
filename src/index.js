@@ -110,7 +110,7 @@ async function handleChat(request, env) {
   }
 
   const data = await anthropicRes.json();
-  return json({ reply: data.content[0].text, usage: data.usage }, 200, origin);
+  return json({ reply: data.content[0].text, usage: data.usage, model: data.model }, 200, origin);
 }
 
 // ---------------------------------------------------------------------------
