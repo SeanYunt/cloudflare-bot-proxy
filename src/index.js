@@ -67,6 +67,13 @@ async function handleChat(request, env) {
     return json({ error: 'Origin not allowed' }, 403, origin);
   }
 
+  // ── Step 1b: Rate limit — 20 requests per IP per site per hour ───────────
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const rateLimited = await checkRateLimit(env.SITES, ip, site_id);
+  if (rateLimited) {
+    return json({ error: 'Rate limit exceeded. Please try again later.' }, 429, origin);
+  }
+
   // ── Step 2: Decrypt API key using a site-specific derived key ─────────────
   // deriveAesKey(master, site_id) produces a unique key per site via HKDF.
   let apiKey;
@@ -168,6 +175,21 @@ function serveWidget(request) {
       'Access-Control-Allow-Origin': '*',
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting — 20 requests per IP per site per hour using KV
+// ---------------------------------------------------------------------------
+const RATE_LIMIT = 20;
+const RATE_WINDOW_SECS = 3600;
+
+async function checkRateLimit(kv, ip, site_id) {
+  const key = `rate:${ip}:${site_id}`;
+  const val = await kv.get(key);
+  const count = val ? parseInt(val, 10) : 0;
+  if (count >= RATE_LIMIT) return true;
+  await kv.put(key, String(count + 1), { expirationTtl: RATE_WINDOW_SECS });
+  return false;
 }
 
 // ---------------------------------------------------------------------------
