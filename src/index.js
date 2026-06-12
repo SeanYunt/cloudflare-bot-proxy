@@ -294,6 +294,7 @@ function bytesToBase64(bytes) {
 function originMatchesDomain(origin, domain) {
   try {
     const host = new URL(origin).hostname;
+    if (host === 'localhost' || host === '127.0.0.1') return true;
     return host === domain || host.endsWith('.' + domain);
   } catch {
     return false;
