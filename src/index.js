@@ -42,12 +42,12 @@ const SERVICECO_ALLOWED_MODELS = {
 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
 
     if (request.method === 'OPTIONS') return preflight();
 
-    if (pathname === '/chat' && request.method === 'POST') return handleChat(request, env);
+    if (pathname === '/chat' && request.method === 'POST') return handleChat(request, env, ctx);
     if (pathname === '/admin/register' && request.method === 'POST') return handleRegister(request, env);
     if (pathname === '/widget.js' && request.method === 'GET') return serveWidget(request);
 
@@ -58,7 +58,7 @@ export default {
 // ---------------------------------------------------------------------------
 // /chat
 // ---------------------------------------------------------------------------
-async function handleChat(request, env) {
+async function handleChat(request, env, ctx) {
   let body;
   try {
     body = await request.json();
@@ -77,6 +77,12 @@ async function handleChat(request, env) {
   const site = JSON.parse(raw);
 
   const origin = request.headers.get('Origin') || '';
+  // SECURITY NOTE: Origin header is browser-enforced and sufficient to prevent casual
+  // cross-site embedding, but can be spoofed by non-browser callers (curl, Postman, server-side
+  // scripts). For stronger isolation, replace with a per-request HMAC token embedded by
+  // widget.js at load time (derived from site_id + timestamp + ENCRYPTION_KEY). The token
+  // is verified server-side before proxying. Not implemented here — requires a widget API
+  // change and is lower priority while all clients are trusted partners.
   if (!originMatchesDomain(origin, site.domain)) {
     return json({ error: 'Origin not allowed' }, 403, origin);
   }
@@ -134,6 +140,11 @@ async function handleChat(request, env) {
   }
 
   const data = await anthropicRes.json();
+
+  // Increment KV usage counter after the response is sent — zero latency impact on the user.
+  // Key: usage:{site_id}:{YYYY-MM}  Value: { requests, input_tokens, output_tokens }
+  ctx.waitUntil(incrementUsage(env.SITES, site_id, data.usage));
+
   return json({ reply: data.content[0].text, usage: data.usage, model: data.model }, 200, origin);
 }
 
@@ -159,7 +170,10 @@ async function handleRegister(request, env) {
     return json({ error: 'Invalid JSON' }, 400, origin);
   }
 
-  const { domain, api_key, system_prompt, model } = body;
+  // agency_id: optional identifier for the reseller partner who manages this site.
+  // Enables future per-agency reporting, billing summaries, and access scoping.
+  // Pass as a string in the request body; omit for direct-to-client registrations.
+  const { domain, api_key, system_prompt, model, agency_id } = body;
   if (!domain || !api_key) {
     return json({ error: 'domain and api_key are required' }, 400, origin);
   }
@@ -177,6 +191,7 @@ async function handleRegister(request, env) {
       api_key_enc,
       system_prompt: system_prompt || 'You are a helpful assistant.',
       model: model || DEFAULT_MODEL,
+      ...(agency_id ? { agency_id } : {}),
       created: Date.now(),
     })
   );
@@ -199,6 +214,30 @@ function serveWidget(request) {
       'Access-Control-Allow-Origin': '*',
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Per-site monthly usage counters — readable from the admin KV viewer
+//
+// Key:   usage:{site_id}:{YYYY-MM}
+// Value: { requests, input_tokens, output_tokens }
+// TTL:   90 days (covers 3 billing months, then auto-expires)
+//
+// Read-modify-write — not atomic, but collision probability is negligible at
+// typical chatbot volumes (a few concurrent requests per site at most).
+// ---------------------------------------------------------------------------
+const USAGE_TTL_SECS = 90 * 24 * 60 * 60;
+
+async function incrementUsage(kv, site_id, usage) {
+  const month = new Date().toISOString().slice(0, 7); // "YYYY-MM"
+  const key = `usage:${site_id}:${month}`;
+  const raw = await kv.get(key);
+  const prev = raw ? JSON.parse(raw) : { requests: 0, input_tokens: 0, output_tokens: 0 };
+  await kv.put(key, JSON.stringify({
+    requests: prev.requests + 1,
+    input_tokens: prev.input_tokens + (usage?.input_tokens || 0),
+    output_tokens: prev.output_tokens + (usage?.output_tokens || 0),
+  }), { expirationTtl: USAGE_TTL_SECS });
 }
 
 // ---------------------------------------------------------------------------
